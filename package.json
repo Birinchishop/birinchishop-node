@@ -1,0 +1,58 @@
+{
+  "name": "birinchishop",
+  "version": "0.1.0",
+  "description": "Official Node.js client for the Birinchi Shop Partner API (CPA affiliate network, Uzbekistan): offers, tracking links, orders, stats, events, webhooks, Meta ads.",
+  "keywords": [
+    "birinchishop",
+    "cpa",
+    "affiliate",
+    "affiliate-network",
+    "partner-api",
+    "uzbekistan",
+    "cod",
+    "postback",
+    "webhook",
+    "keitaro",
+    "binom",
+    "sdk"
+  ],
+  "homepage": "https://birinchishop.uz/api/v1/docs",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Birinchishop/birinchishop-node.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Birinchishop/birinchishop-node/issues"
+  },
+  "license": "MIT",
+  "author": "Birinchi Shop <noreply@birinchishop.uz>",
+  "type": "commonjs",
+  "main": "./src/index.cjs",
+  "module": "./src/index.mjs",
+  "types": "./src/index.d.cts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./src/index.d.mts",
+        "default": "./src/index.mjs"
+      },
+      "require": {
+        "types": "./src/index.d.cts",
+        "default": "./src/index.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "test": "node --test test/"
+  }
+}

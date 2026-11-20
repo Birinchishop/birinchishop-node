@@ -6,9 +6,13 @@ const crypto = require('node:crypto');
 const {
   Birinchishop, BirinchishopError, BirinchishopSignatureError,
   verifyWebhookSignature, constructWebhookEvent, fillTrackingUrl, VERSION,
+  InvalidRequestError, AuthenticationError, PermissionDeniedError, NotFoundError, ConflictError,
+  RateLimitError, ServerError, NetworkError,
+  POSTBACK_MACROS, TEST_HEADER, TEST_KEY_PREFIX, LIVE_KEY_PREFIX, TEST_ID_BASE,
 } = require('../src/index.cjs');
 
 const KEY = 'bsk_live_test_xxxxxxxx';
+const TEST_KEY = 'bsk_test_AAAAAAAAAAAA_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
 function mockFetch(responses) {
   const calls = [];
@@ -167,6 +171,7 @@ test('all endpoints map to the documented method + path', async () => {
     ['getStats', [{ group_by: 'offer' }], 'GET', '/stats'],
     ['listEvents', [{ after: 5 }], 'GET', '/events'],
     ['getOrderSaleChance', [3], 'GET', '/orders/3/sale-chance'],
+    ['setTestOrderStatus', [2000000001, 'delivered'], 'POST', '/sandbox/orders/2000000001/status'],
     ['getInsights', [], 'GET', '/insights'],
     ['getAdsStatus', [], 'GET', '/ads/status'],
     ['listCampaigns', [{ period: '30d' }], 'GET', '/ads/campaigns'],
@@ -183,7 +188,7 @@ test('all endpoints map to the documented method + path', async () => {
     ['getReference', [], 'GET', '/reference'],
   ];
   const f = mockFetch(expected.map(() => ok({})));
-  const c = client(f);
+  const c = client(f, { apiKey: TEST_KEY });
   for (const [m, args] of expected) await c[m](...args);
   expected.forEach(([m, , method, path], i) => {
     assert.equal(f.calls[i].init.method, method, m);
@@ -269,4 +274,135 @@ test('fillTrackingUrl fills given values and drops unused placeholders', () => {
   assert.equal(fillTrackingUrl(tpl, { click_id: '{clickid}', sub1: 'camp 1&x' }),
     'https://birinchishop.uz/l/abc123?click_id={clickid}&sub1=camp%201%26x');
   assert.equal(fillTrackingUrl(tpl), 'https://birinchishop.uz/l/abc123');
+});
+
+// ─── 0.2.0: test mode (sandbox), error subclasses, postback macros ─────
+
+test('isTestMode follows the key prefix', () => {
+  assert.equal(client(async () => {}).isTestMode(), false);
+  assert.equal(client(async () => {}, { apiKey: TEST_KEY }).isTestMode(), true);
+  assert.equal(TEST_KEY_PREFIX, 'bsk_test_');
+  assert.equal(LIVE_KEY_PREFIX, 'bsk_live_');
+  assert.equal(TEST_ID_BASE, 2000000000);
+});
+
+test('setTestOrderStatus refuses a live key without sending a request', async () => {
+  const f = mockFetch([]);
+  await assert.rejects(() => client(f).setTestOrderStatus(2000000001, 'delivered'), (e) => {
+    assert.ok(e instanceof PermissionDeniedError);
+    assert.ok(e instanceof BirinchishopError);
+    assert.equal(e.code, 'test_mode_only');
+    return true;
+  });
+  assert.equal(f.calls.length, 0);
+});
+
+test('setTestOrderStatus with a test key posts the status and is not retried', async () => {
+  const f = mockFetch([
+    ok({ order: { id: 2000000001, status: 'delivered', test: true }, previous_status: 'new', webhooks: { matched: 0, sent: 0, skipped_rate_limit: 0 } }),
+  ]);
+  const r = await client(f, { apiKey: TEST_KEY }).setTestOrderStatus('2000000001', 'delivered');
+  assert.equal(r.data.order.status, 'delivered');
+  assert.equal(r.data.previous_status, 'new');
+  const { url, init, body } = f.calls[0];
+  assert.equal(init.method, 'POST');
+  assert.equal(new URL(url).pathname, '/api/v1/sandbox/orders/2000000001/status');
+  assert.deepEqual(body, { status: 'delivered' });
+  assert.equal(init.headers.Authorization, `Bearer ${TEST_KEY}`);
+
+  const f2 = mockFetch([{ status: 500, json: { error: { code: 'internal_error', message: 'x' }, request_id: 'a' } }]);
+  await assert.rejects(() => client(f2, { apiKey: TEST_KEY }).setTestOrderStatus(2000000001, 'shipping'), ServerError);
+  assert.equal(f2.calls.length, 1, 'sandbox status changes are not retried');
+});
+
+test('createOrder with a test key is the same request; the response carries test + live_orders_allowed', async () => {
+  const f = mockFetch([{ status: 201, json: { data: { id: 2000000123, status: 'new', test: true, live_orders_allowed: false }, request_id: 'r' },
+    headers: { 'content-type': 'application/json', 'X-Birinchishop-Mode': 'test' } }]);
+  const r = await client(f, { apiKey: TEST_KEY }).createOrder({ link_id: 1, phone: '+998901234567' }, { idempotencyKey: 'lead-1' });
+  assert.equal(r.data.test, true);
+  assert.equal(r.data.live_orders_allowed, false);
+  assert.ok(r.data.id >= TEST_ID_BASE);
+  assert.equal(f.calls[0].init.headers['Idempotency-Key'], 'lead-1');
+  assert.equal(new URL(f.calls[0].url).pathname, '/api/v1/orders');
+});
+
+test('not_available_in_test_mode maps to PermissionDeniedError', async () => {
+  const f = mockFetch([{ status: 403, json: { error: { code: 'not_available_in_test_mode', message: 'x' }, request_id: 'a' } }]);
+  await assert.rejects(() => client(f, { apiKey: TEST_KEY }).pauseCampaign(1),
+    (e) => e instanceof PermissionDeniedError && e.code === 'not_available_in_test_mode' && e.name === 'PermissionDeniedError');
+});
+
+test('HTTP statuses map to error subclasses (all extend BirinchishopError)', async () => {
+  const cases = [
+    [400, 'invalid_request', InvalidRequestError], [413, 'payload_too_large', InvalidRequestError],
+    [422, 'invalid_request', InvalidRequestError], [401, 'unauthorized', AuthenticationError],
+    [403, 'insufficient_scope', PermissionDeniedError], [404, 'order_not_found', NotFoundError],
+    [409, 'duplicate_order', ConflictError], [429, 'daily_order_limit', RateLimitError],
+    [503, 'offer_temporarily_unavailable', ServerError], [418, 'teapot', BirinchishopError],
+  ];
+  for (const [status, code, Cls] of cases) {
+    const f = mockFetch([{ status, json: { error: { code, message: 'x' }, request_id: 'a' } }]);
+    await assert.rejects(() => client(f).createLink({ offer_id: 1 }), (e) => {
+      assert.ok(e instanceof Cls, `${status} -> ${Cls.name}`);
+      assert.ok(e instanceof BirinchishopError);
+      assert.equal(e.status, status);
+      assert.equal(e.code, code);
+      return true;
+    });
+  }
+  const f = mockFetch([{ throw: new TypeError('fetch failed') }]);
+  await assert.rejects(() => client(f, { maxRetries: 0 }).getAccount(), (e) => e instanceof NetworkError && e.code === 'network_error');
+  const old = process.env.BSK_KEY; delete process.env.BSK_KEY;
+  assert.throws(() => new Birinchishop({ fetch: async () => {} }), (e) => e instanceof AuthenticationError && e.code === 'missing_api_key');
+  assert.throws(() => new Birinchishop({ apiKey: '   ', fetch: async () => {} }), (e) => e.code === 'missing_api_key');
+  if (old !== undefined) process.env.BSK_KEY = old;
+});
+
+test('createOrder validates required fields and the Idempotency-Key format before sending', async () => {
+  const f = mockFetch([]);
+  const c = client(f);
+  await assert.rejects(() => c.createOrder({ phone: '+998901234567' }), (e) => e instanceof InvalidRequestError && e.details[0].field === 'link_id');
+  await assert.rejects(() => c.createOrder({ link_id: 1 }), (e) => e instanceof InvalidRequestError && e.details[0].field === 'phone');
+  await assert.rejects(() => c.createOrder({ link_id: 1, phone: '+998901234567' }, { idempotencyKey: 'bad key!' }),
+    (e) => e.code === 'invalid_request' && e.details[0].field === 'Idempotency-Key');
+  await assert.rejects(() => c.createOrder({ link_id: 1, phone: '+998901234567' }, { idempotencyKey: 'x'.repeat(129) }), InvalidRequestError);
+  assert.equal(f.calls.length, 0);
+});
+
+test('path ids: digit strings only, max int32', async () => {
+  const f = mockFetch([ok({ id: 2147483647 })]);
+  const c = client(f);
+  await c.getOrder(2147483647);
+  for (const bad of [0, -1, 1.5, 2147483648, '1e3', ' 3', '0x10', '', null, true]) {
+    await assert.rejects(() => c.getOrder(bad), InvalidRequestError, String(bad));
+  }
+  assert.equal(f.calls.length, 1);
+});
+
+test('Date filters: date_from/date_to as Asia/Tashkent YYYY-MM-DD, updated_since as ISO', async () => {
+  const f = mockFetch([ok([], { page: 1, limit: 20, total: 0, total_pages: 0 })]);
+  await client(f).listOrders({ date_from: new Date('2026-11-01T20:30:00Z'), date_to: new Date('2026-11-02T10:00:00Z'), updated_since: new Date('2026-11-01T00:00:00Z') });
+  const q = new URL(f.calls[0].url).searchParams;
+  assert.equal(q.get('date_from'), '2026-11-02'); // 20:30 UTC = 01:30 next day in Tashkent
+  assert.equal(q.get('date_to'), '2026-11-02');
+  assert.equal(q.get('updated_since'), '2026-11-01T00:00:00.000Z');
+});
+
+test('postback macros include payout_earned and test', () => {
+  assert.ok(POSTBACK_MACROS.includes('payout_earned'));
+  assert.ok(POSTBACK_MACROS.includes('test'));
+  assert.ok(Object.isFrozen(POSTBACK_MACROS));
+  const spec = JSON.parse(require('node:fs').readFileSync(require('node:path').join(__dirname, 'fixtures', 'openapi.json'), 'utf8'));
+  const fromSpec = spec['x-postback-macros'] || spec.info?.['x-postback-macros'];
+  if (fromSpec) assert.deepEqual([...POSTBACK_MACROS], fromSpec);
+});
+
+test('test webhook events are recognisable; non-object bodies are rejected', () => {
+  const t = 1_800_000_000;
+  const body = '{"id":"evt_test_abc","type":"order.created","test":true,"data":{"order_id":2000000001}}';
+  const evt = constructWebhookEvent(body, sign(body, t), SECRET, { now: t });
+  assert.equal(evt.test, true);
+  assert.equal(TEST_HEADER, 'x-birinchishop-test');
+  assert.throws(() => constructWebhookEvent('42', sign('42', t), SECRET, { now: t }), TypeError);
+  assert.throws(() => constructWebhookEvent('not json', sign('not json', t), SECRET, { now: t }), SyntaxError);
 });

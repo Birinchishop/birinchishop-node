@@ -10,6 +10,18 @@ export type OfferSort = 'recommended' | 'newest' | 'best_selling' | 'highest_pay
 export type Lang = 'uz' | 'ru' | 'en';
 export type Scope = 'account:read' | 'offers:read' | 'links:read' | 'links:write' | 'orders:read' | 'orders:write'
   | 'stats:read' | 'events:read' | 'webhooks:manage' | 'insights:read' | 'ads:read' | 'ads:write';
+/** `live` keys (`bsk_live_`) create real orders; `test` keys (`bsk_test_`) never create anything. */
+export type KeyMode = 'live' | 'test';
+/** Statuses accepted by setTestOrderStatus (every order status except `new`). */
+export type TestOrderStatus = Exclude<OrderStatus, 'new'>;
+/**
+ * Macros replaced in a postback URL (`kind: 'postback'`), e.g. `{click_id}`.
+ * `payout` is the offer payout on every event; `payout_earned` is the payout on `sale` and 0 otherwise
+ * (use it for tracker revenue); `test` is 1 for test events (test key) and 0 for real ones.
+ */
+export type PostbackMacro = 'click_id' | 'sub1' | 'sub2' | 'sub3' | 'sub4' | 'sub5' | 'order_id' | 'external_id' | 'status'
+  | 'conversion_status' | 'payout' | 'payout_earned' | 'customer_price' | 'currency' | 'offer_id' | 'link_id' | 'event' | 'event_id'
+  | 'timestamp' | 'test';
 
 export interface PageMeta { page: number; limit: number; total: number; total_pages: number; [k: string]: unknown }
 export interface Envelope<T, M = undefined> { data: T; meta?: M; request_id: string }
@@ -26,7 +38,7 @@ export interface Account {
   min_withdrawal: number;
   currency: Currency;
   created_at: string;
-  api_key: { name: string; scopes: Scope[]; expires_at: string | null };
+  api_key: { name: string; scopes: Scope[]; expires_at: string | null; mode?: KeyMode; [k: string]: unknown };
 }
 
 export interface Offer {
@@ -85,6 +97,8 @@ export interface Link {
   orders?: number;
   delivered?: number;
   created_at: string;
+  /** true for a link "created" with a test key: validated but NOT created (fake id >= 2000000000). */
+  test?: boolean;
 }
 
 export interface Tracking {
@@ -113,6 +127,18 @@ export interface Order {
   source: 'api' | 'panel' | 'link' | 'landing' | 'meta_ads';
   sale_chance_percent: number | null;
   tracking: Tracking | null;
+  /** true for an order "created" with a test key: nothing was created (fake id >= 2000000000). */
+  test?: boolean;
+  /** Test orders only: whether the same order would also pass with your live key (needs 3 delivered orders or admin approval). */
+  live_orders_allowed?: boolean;
+}
+
+/** Result of setTestOrderStatus. */
+export interface TestOrderStatusResult {
+  order: Order;
+  previous_status: OrderStatus;
+  /** Test deliveries to your active webhooks/postbacks (max 30 per 10 minutes). */
+  webhooks: { matched: number; sent: number; skipped_rate_limit: number; results?: Array<Record<string, unknown>>; [k: string]: unknown };
 }
 
 export interface OrderCreate {
@@ -263,11 +289,13 @@ export interface WebhookUpdate { url?: string; events?: EventType[]; description
 
 /** Signed JSON webhook body. */
 export interface WebhookEvent {
+  /** `evt_...`; test events have ids `evt_test_...`. */
   id: string;
   type: EventType;
   api_version: string;
   created_at: string;
   data: Event;
+  /** true for test events sent for a test key (also header `X-Birinchishop-Test: true`). */
   test?: boolean;
 }
 
@@ -315,7 +343,7 @@ export interface CreateOrderOptions extends RequestOptions {
 }
 
 export interface ClientOptions {
-  /** `bsk_live_...` key. Default: process.env.BSK_KEY. */
+  /** `bsk_live_...` or `bsk_test_...` (sandbox) key. Default: process.env.BSK_KEY. */
   apiKey?: string;
   /** Default https://birinchishop.uz/api/v1 */
   baseUrl?: string;
@@ -340,31 +368,60 @@ export declare class BirinchishopError extends Error {
   retryAfter?: number;
   body?: unknown;
 }
+/** 400 / 413 / 415 / 422, or a client-side check (`invalid_request`). */
+export declare class InvalidRequestError extends BirinchishopError {}
+/** 401 (`unauthorized`, `key_revoked`, `key_expired`), or no key (`missing_api_key`). */
+export declare class AuthenticationError extends BirinchishopError {}
+/** 403 (`insufficient_scope`, `orders_write_not_allowed`, `not_available_in_test_mode`, `test_mode_only`, ...). */
+export declare class PermissionDeniedError extends BirinchishopError {}
+/** 404 (`offer_not_found`, `order_not_found`, ...). */
+export declare class NotFoundError extends BirinchishopError {}
+/** 409 (`duplicate_order`, `link_limit_reached`, ...). */
+export declare class ConflictError extends BirinchishopError {}
+/** 429 (`rate_limited` is retried automatically; `daily_order_limit` is not). */
+export declare class RateLimitError extends BirinchishopError {}
+/** 5xx (`internal_error`, `offer_temporarily_unavailable`, `http_502`, ...). */
+export declare class ServerError extends BirinchishopError {}
+/** No HTTP response: `network_error`, `timeout`, `aborted` (status 0). */
+export declare class NetworkError extends BirinchishopError {}
 export declare class BirinchishopSignatureError extends Error {}
 
 export declare class Birinchishop {
   constructor(options?: ClientOptions);
   readonly baseUrl: string;
+  readonly apiKey: string;
+  readonly userAgent: string;
+  readonly timeoutMs: number;
+  readonly maxRetries: number;
+  /** true for a test (sandbox) key `bsk_test_...`. */
+  isTestMode(): boolean;
   request<T = unknown>(method: string, path: string, opts?: RequestOptions & { query?: Record<string, unknown>; body?: unknown }): Promise<T>;
 
   getAccount(opts?: RequestOptions): Promise<Envelope<Account>>;
 
   listOffers(params?: ListOffersParams, opts?: RequestOptions): Promise<ListEnvelope<Offer>>;
-  getOffer(offerId: number, params?: { lang?: Lang }, opts?: RequestOptions): Promise<Envelope<OfferDetail>>;
+  getOffer(offerId: number | string, params?: { lang?: Lang }, opts?: RequestOptions): Promise<Envelope<OfferDetail>>;
 
   listLinks(params?: ListLinksParams, opts?: RequestOptions): Promise<ListEnvelope<Link>>;
-  getLink(linkId: number, opts?: RequestOptions): Promise<Envelope<Link>>;
+  getLink(linkId: number | string, opts?: RequestOptions): Promise<Envelope<Link>>;
   createLink(body: { offer_id: number; name?: string }, opts?: RequestOptions): Promise<Envelope<Link>>;
 
   listOrders(params?: ListOrdersParams, opts?: RequestOptions): Promise<ListEnvelope<Order>>;
-  getOrder(orderId: number, opts?: RequestOptions): Promise<Envelope<Order>>;
+  getOrder(orderId: number | string, opts?: RequestOptions): Promise<Envelope<Order>>;
   /**
-   * Submit a REAL customer order (lead). A call center phones the customer and a courier delivers.
+   * Submit a REAL customer order (lead) with a live key. A call center phones the customer and a courier delivers.
    * Only for a real customer who asked to order. Never send test, sample or fake orders — the account gets blocked.
    * Requires scope orders:write and an account with at least 3 delivered orders (or admin approval).
+   * With a test key (`bsk_test_...`) every validation runs but nothing is created (`data.test === true`).
    */
   createOrder(body: OrderCreate, opts?: CreateOrderOptions): Promise<Envelope<Order> & { replayed?: true }>;
-  getOrderSaleChance(orderId: number, opts?: RequestOptions): Promise<Envelope<SaleChance>>;
+  getOrderSaleChance(orderId: number | string, opts?: RequestOptions): Promise<Envelope<SaleChance>>;
+  /**
+   * POST /sandbox/orders/{order_id}/status — TEST KEY ONLY (scope orders:write). Changes an in-memory test order and
+   * sends a signed test `order.status_changed` event to your webhooks/postbacks. Nothing is stored.
+   * Rejects with PermissionDeniedError (`test_mode_only`) for a live key, without sending a request.
+   */
+  setTestOrderStatus(orderId: number | string, status: TestOrderStatus, opts?: RequestOptions): Promise<Envelope<TestOrderStatusResult>>;
 
   getStats(params?: StatsParams, opts?: RequestOptions): Promise<Envelope<StatsRow[], StatsMeta>>;
   listEvents(params?: ListEventsParams, opts?: RequestOptions): Promise<Envelope<Event[], { next_cursor: number; has_more: boolean }>>;
@@ -414,6 +471,10 @@ export declare function fillTrackingUrl(
 ): string;
 
 export declare const SIGNATURE_HEADER: 'x-birinchishop-signature';
+export declare const TEST_HEADER: 'x-birinchishop-test';
+export declare const LIVE_KEY_PREFIX: 'bsk_live_';
+export declare const TEST_KEY_PREFIX: 'bsk_test_';
+export declare const TEST_ID_BASE: 2000000000;
 export declare const VERSION: string;
 export declare const API_VERSION: string;
 export declare const DEFAULT_BASE_URL: string;
@@ -423,6 +484,7 @@ export declare const PAYOUT_STATUSES: readonly PayoutStatus[];
 export declare const EVENT_TYPES: readonly EventType[];
 export declare const OFFER_SORTS: readonly OfferSort[];
 export declare const SCOPES: readonly Scope[];
+/** Every macro name (see PostbackMacro). Typed as string[] so `.includes(anyString)` keeps compiling. */
 export declare const POSTBACK_MACROS: readonly string[];
 
 export default Birinchishop;

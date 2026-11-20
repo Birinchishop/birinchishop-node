@@ -1,7 +1,7 @@
 {
   "name": "birinchishop",
-  "version": "0.1.0",
-  "description": "Official Node.js client for the Birinchi Shop Partner API (CPA affiliate network, Uzbekistan): offers, tracking links, orders, stats, events, webhooks, Meta ads.",
+  "version": "0.2.0",
+  "description": "Official Node.js client for the Birinchi Shop Partner API (CPA affiliate network, Uzbekistan): offers, tracking links, orders, stats, events, webhooks, Meta ads, test mode (sandbox).",
   "keywords": [
     "birinchishop",
     "cpa",
@@ -14,7 +14,8 @@
     "webhook",
     "keitaro",
     "binom",
-    "sdk"
+    "sdk",
+    "sandbox"
   ],
   "homepage": "https://birinchishop.uz/api/v1/docs",
   "repository": {
@@ -46,6 +47,7 @@
   "files": [
     "src",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "engines": {

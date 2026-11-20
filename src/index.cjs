@@ -5,7 +5,7 @@
 
 const crypto = require('node:crypto');
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const API_VERSION = '2026-10-23';
 const DEFAULT_BASE_URL = 'https://birinchishop.uz/api/v1';
 
@@ -17,14 +17,24 @@ const OFFER_SORTS = Object.freeze(['recommended', 'newest', 'best_selling', 'hig
 const SCOPES = Object.freeze(['account:read', 'offers:read', 'links:read', 'links:write', 'orders:read', 'orders:write',
   'stats:read', 'events:read', 'webhooks:manage', 'insights:read', 'ads:read', 'ads:write']);
 const POSTBACK_MACROS = Object.freeze(['click_id', 'sub1', 'sub2', 'sub3', 'sub4', 'sub5', 'order_id', 'external_id', 'status',
-  'conversion_status', 'payout', 'customer_price', 'currency', 'offer_id', 'link_id', 'event', 'event_id', 'timestamp']);
+  'conversion_status', 'payout', 'payout_earned', 'customer_price', 'currency', 'offer_id', 'link_id', 'event', 'event_id',
+  'timestamp', 'test']);
 const SIGNATURE_HEADER = 'x-birinchishop-signature';
+/** Present (value "true") on test events sent for a test key. The event body also has `test: true`. */
+const TEST_HEADER = 'x-birinchishop-test';
+/** Key prefixes: live keys create real orders, test keys (sandbox) never create anything. */
+const LIVE_KEY_PREFIX = 'bsk_live_';
+const TEST_KEY_PREFIX = 'bsk_test_';
+/** Test (sandbox) objects get ids from this value up. */
+const TEST_ID_BASE = 2000000000;
+const MAX_ID = 2147483647;
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /** Error returned by the API (`{ error: { code, message, details }, request_id }`) or raised by the client. */
 class BirinchishopError extends Error {
   constructor(message, { status = 0, code = 'unknown_error', details, requestId, retryAfter, body, cause } = {}) {
     super(message, cause ? { cause } : undefined);
-    this.name = 'BirinchishopError';
+    this.name = new.target.name;
     this.status = status;          // HTTP status, 0 for network/timeout errors
     this.code = code;              // stable machine-readable code: branch on this, not on message
     this.details = details;        // e.g. [{ field, message }] for invalid_request
@@ -34,11 +44,44 @@ class BirinchishopError extends Error {
   }
 }
 
+// Subclasses group errors by HTTP status; catching BirinchishopError still catches every one of them.
+/** 400 / 413 / 415 / 422, or a client-side check (`invalid_request`). */
+class InvalidRequestError extends BirinchishopError {}
+/** 401 (`unauthorized`, `key_revoked`, `key_expired`), or no key (`missing_api_key`). */
+class AuthenticationError extends BirinchishopError {}
+/** 403 (`insufficient_scope`, `orders_write_not_allowed`, `not_available_in_test_mode`, `test_mode_only`, ...). */
+class PermissionDeniedError extends BirinchishopError {}
+/** 404 (`offer_not_found`, `order_not_found`, ...). */
+class NotFoundError extends BirinchishopError {}
+/** 409 (`duplicate_order`, `link_limit_reached`, ...). */
+class ConflictError extends BirinchishopError {}
+/** 429 (`rate_limited` is retried automatically; `daily_order_limit` is not). */
+class RateLimitError extends BirinchishopError {}
+/** 5xx (`internal_error`, `offer_temporarily_unavailable`, `http_502`, ...). */
+class ServerError extends BirinchishopError {}
+/** No HTTP response: `network_error`, `timeout` or `aborted` (status 0). */
+class NetworkError extends BirinchishopError {}
+
+/** Picks the error subclass for an HTTP status. */
+function errorClassFor(status) {
+  if ([400, 413, 415, 422].includes(status)) return InvalidRequestError;
+  if (status === 401) return AuthenticationError;
+  if (status === 403) return PermissionDeniedError;
+  if (status === 404) return NotFoundError;
+  if (status === 409) return ConflictError;
+  if (status === 429) return RateLimitError;
+  if (status >= 500) return ServerError;
+  return BirinchishopError;
+}
+
 class BirinchishopSignatureError extends Error {
   constructor(message) { super(message); this.name = 'BirinchishopSignatureError'; }
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// YYYY-MM-DD of a Date in Asia/Tashkent (UTC+5, no DST): the API's date filters are Tashkent dates.
+const tashkentDate = (d) => new Date(d.getTime() + 5 * 3600e3).toISOString().slice(0, 10);
 
 function toQuery(params) {
   if (!params) return '';
@@ -46,7 +89,7 @@ function toQuery(params) {
   for (const [k, v] of Object.entries(params)) {
     if (v === undefined || v === null || v === '') continue;
     if (Array.isArray(v)) qs.set(k, v.join(','));
-    else if (v instanceof Date) qs.set(k, v.toISOString());
+    else if (v instanceof Date) qs.set(k, k === 'date_from' || k === 'date_to' ? tashkentDate(v) : v.toISOString());
     else qs.set(k, String(v));
   }
   const s = qs.toString();
@@ -54,8 +97,8 @@ function toQuery(params) {
 }
 
 function pathId(v, name) {
-  const n = Number(v);
-  if (!Number.isInteger(n) || n < 1) throw new BirinchishopError(`${name} must be a positive integer`, { code: 'invalid_request' });
+  const n = typeof v === 'string' ? (/^\d{1,10}$/.test(v) ? Number(v) : NaN) : (typeof v === 'number' ? v : NaN);
+  if (!Number.isInteger(n) || n < 1 || n > MAX_ID) throw new InvalidRequestError(`${name} must be a positive integer`, { code: 'invalid_request' });
   return n;
 }
 
@@ -71,7 +114,7 @@ function parseRetryAfter(headers) {
 class Birinchishop {
   /**
    * @param {object} [options]
-   * @param {string} [options.apiKey] API key `bsk_live_...` (default: process.env.BSK_KEY)
+   * @param {string} [options.apiKey] API key `bsk_live_...` or `bsk_test_...` (default: process.env.BSK_KEY)
    * @param {string} [options.baseUrl] default https://birinchishop.uz/api/v1
    * @param {number} [options.timeoutMs] per-request timeout, default 30000
    * @param {number} [options.maxRetries] retries for 429 rate_limited, 5xx and network errors, default 2
@@ -83,8 +126,8 @@ class Birinchishop {
       throw new BirinchishopError('The API key is a server-side secret: do not use this client in a browser.', { code: 'browser_not_allowed' });
     }
     const env = typeof process !== 'undefined' && process.env ? process.env : {};
-    this.apiKey = options.apiKey ?? env.BSK_KEY;
-    if (!this.apiKey) throw new BirinchishopError('API key is required: pass { apiKey } or set BSK_KEY.', { code: 'missing_api_key' });
+    this.apiKey = String(options.apiKey ?? env.BSK_KEY ?? '').trim();
+    if (!this.apiKey) throw new AuthenticationError('API key is required: pass { apiKey } or set BSK_KEY.', { code: 'missing_api_key' });
     this.baseUrl = String(options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
     this.timeoutMs = options.timeoutMs ?? 30000;
     this.maxRetries = options.maxRetries ?? 2;
@@ -92,6 +135,12 @@ class Birinchishop {
     if (typeof this._fetch !== 'function') throw new BirinchishopError('fetch is not available: use Node.js 18+ or pass { fetch }.', { code: 'fetch_unavailable' });
     this.userAgent = `birinchishop-node/${VERSION}${options.userAgent ? ` ${options.userAgent}` : ''}`;
   }
+
+  /**
+   * True for a test (sandbox) key `bsk_test_...`: reads return real data, but POST /orders and POST /links
+   * run every live validation and create NOTHING (response has `test: true` and a fake id >= 2000000000).
+   */
+  isTestMode() { return this.apiKey.startsWith(TEST_KEY_PREFIX); }
 
   /**
    * Low-level request. Returns the parsed JSON envelope `{ data, meta?, request_id }`.
@@ -122,10 +171,10 @@ class Birinchishop {
       } catch (e) {
         clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', onAbort);
-        if (signal?.aborted) throw new BirinchishopError('Request aborted', { code: 'aborted', cause: e });
+        if (signal?.aborted) throw new NetworkError('Request aborted', { code: 'aborted', cause: e });
         const timedOut = ctrl.signal.aborted;
         if (canRetry && attempt < this.maxRetries) { await sleep(this._backoff(attempt)); continue; }
-        throw new BirinchishopError(timedOut ? `Request timed out after ${this.timeoutMs} ms` : `Network error: ${e.message}`,
+        throw new NetworkError(timedOut ? `Request timed out after ${this.timeoutMs} ms` : `Network error: ${e.message}`,
           { code: timedOut ? 'timeout' : 'network_error', cause: e });
       }
       clearTimeout(timer);
@@ -141,7 +190,7 @@ class Birinchishop {
 
       const err = json?.error;
       const retryAfter = parseRetryAfter(res.headers);
-      const e = new BirinchishopError(err?.message || `HTTP ${res.status}`, {
+      const e = new (errorClassFor(res.status))(err?.message || `HTTP ${res.status}`, {
         status: res.status,
         code: err?.code || (res.ok ? 'invalid_response' : `http_${res.status}`),
         details: err?.details,
@@ -177,31 +226,60 @@ class Birinchishop {
   listLinks(params = {}, opts) { return this.request('GET', '/links', { ...opts, query: params }); }
   /** GET /links/{link_id} — scope links:read */
   async getLink(linkId, opts) { return this.request('GET', `/links/${pathId(linkId, 'link_id')}`, opts); }
-  /** POST /links — scope links:write. Body: { offer_id, name? }. Check offer.my_links first to avoid duplicates. */
+  /**
+   * POST /links — scope links:write. Body: { offer_id, name? }. Check offer.my_links first to avoid duplicates.
+   * With a test key the link is validated but NOT created (`test: true`).
+   */
   createLink(body, opts) { return this.request('POST', '/links', { ...opts, body }); }
 
   // ─── Orders ────────────────────────────────────────────────
   /** GET /orders — scope orders:read. Paginated. */
   listOrders(params = {}, opts) { return this.request('GET', '/orders', { ...opts, query: params }); }
-  /** GET /orders/{order_id} — scope orders:read */
+  /** GET /orders/{order_id} — scope orders:read. Test orders (id >= 2000000000) are returned for 24 hours. */
   async getOrder(orderId, opts) { return this.request('GET', `/orders/${pathId(orderId, 'order_id')}`, opts); }
   /**
    * POST /orders — scope orders:write.
    *
-   * WARNING: this creates a REAL order. A call center phones the customer and a courier delivers.
+   * WARNING: with a live key this creates a REAL order. A call center phones the customer and a courier delivers.
    * Use it only for a real customer who asked to order, with their correct phone number.
-   * Never send test, sample or fake orders: the account gets blocked.
+   * Never send test, sample or fake orders: the account gets blocked. To test an integration use a
+   * test key (`bsk_test_...`): every validation runs but nothing is created.
    *
    * An Idempotency-Key is always sent (generated if you do not pass one), so retries never create duplicates.
    * Pass your own stable key (e.g. your lead id) to make retries across process restarts safe too.
    * A replay returns HTTP 200 and the SDK sets `replayed: true` on the result.
    */
-  createOrder(body, { idempotencyKey, ...opts } = {}) {
+  async createOrder(body, { idempotencyKey, ...opts } = {}) {
+    for (const f of ['link_id', 'phone']) {
+      if (body?.[f] === undefined || body?.[f] === null || body?.[f] === '') {
+        throw new InvalidRequestError(`${f} is required`, { code: 'invalid_request', details: [{ field: f, message: 'is required' }] });
+      }
+    }
     const key = idempotencyKey ?? crypto.randomUUID();
+    if (typeof key !== 'string' || !IDEMPOTENCY_KEY_RE.test(key)) {
+      throw new InvalidRequestError('Idempotency-Key must be 1-128 characters: A-Z a-z 0-9 . _ : -',
+        { code: 'invalid_request', details: [{ field: 'Idempotency-Key', message: 'invalid format' }] });
+    }
     return this.request('POST', '/orders', { ...opts, body, retry: opts.retry ?? true, headers: { ...opts.headers, 'Idempotency-Key': key } });
   }
   /** GET /orders/{order_id}/sale-chance — scope insights:read */
   async getOrderSaleChance(orderId, opts) { return this.request('GET', `/orders/${pathId(orderId, 'order_id')}/sale-chance`, opts); }
+
+  // ─── Sandbox (test keys only) ─────────────────────────────
+  /**
+   * POST /sandbox/orders/{order_id}/status — scope orders:write, TEST KEY ONLY.
+   * Changes an in-memory test order and sends a signed test `order.status_changed` event to your active
+   * webhooks/postbacks; resolves to `{ order, previous_status, webhooks }`. Nothing is stored.
+   * With a live key it rejects with PermissionDeniedError (`test_mode_only`) without sending a request.
+   * @param {number|string} orderId test order id (>= 2000000000)
+   * @param {'processing'|'callback'|'confirmed'|'packed'|'shipping'|'delivered'|'returned'|'cancelled'} status
+   */
+  async setTestOrderStatus(orderId, status, opts) {
+    if (!this.isTestMode()) {
+      throw new PermissionDeniedError('setTestOrderStatus works only with a test key (bsk_test_...).', { code: 'test_mode_only' });
+    }
+    return this.request('POST', `/sandbox/orders/${pathId(orderId, 'order_id')}/status`, { ...opts, body: { status } });
+  }
 
   // ─── Stats & events ───────────────────────────────────────
   /** GET /stats — scope stats:read. group_by: day | offer | link; dates are Asia/Tashkent. */
@@ -248,7 +326,7 @@ class Birinchishop {
   // ─── Pagination helpers ───────────────────────────────────
   /** Iterate all items of a page-based list: 'listOffers' | 'listLinks' | 'listOrders'. */
   async *paginate(method, params = {}, opts) {
-    if (!['listOffers', 'listLinks', 'listOrders'].includes(method)) throw new BirinchishopError(`paginate: unsupported method ${method}`, { code: 'invalid_request' });
+    if (!['listOffers', 'listLinks', 'listOrders'].includes(method)) throw new InvalidRequestError(`paginate: unsupported method ${method}`, { code: 'invalid_request' });
     let page = params.page ?? 1;
     for (;;) {
       const r = await this[method]({ ...params, page, limit: params.limit ?? 100 }, opts);
@@ -321,15 +399,19 @@ function verifyWebhookSignature(rawBody, header, secret, { toleranceSec = 300, n
 }
 
 /**
- * Verify the signature and return the parsed event `{ id, type, api_version, created_at, data }`.
- * Throws BirinchishopSignatureError if the signature is invalid or too old.
+ * Verify the signature and return the parsed event `{ id, type, api_version, created_at, data, test? }`.
+ * Throws BirinchishopSignatureError if the signature is invalid or too old, SyntaxError if the (correctly
+ * signed) body is not JSON and TypeError if it is not a JSON object.
  * Events may arrive twice or out of order: deduplicate by `event.id`.
+ * Test events (sent for a test key) have `test: true` and the header `X-Birinchishop-Test: true`.
  */
 function constructWebhookEvent(rawBody, header, secret, options) {
   if (!verifyWebhookSignature(rawBody, header, secret, options)) {
     throw new BirinchishopSignatureError('Invalid or expired X-Birinchishop-Signature');
   }
-  return JSON.parse(toBuffer(rawBody).toString('utf8'));
+  const event = JSON.parse(toBuffer(rawBody).toString('utf8'));
+  if (event === null || typeof event !== 'object' || Array.isArray(event)) throw new TypeError('Webhook body is not a JSON object');
+  return event;
 }
 
 /**
@@ -358,10 +440,22 @@ module.exports = {
   default: Birinchishop,
   BirinchishopError,
   BirinchishopSignatureError,
+  InvalidRequestError,
+  AuthenticationError,
+  PermissionDeniedError,
+  NotFoundError,
+  ConflictError,
+  RateLimitError,
+  ServerError,
+  NetworkError,
   verifyWebhookSignature,
   constructWebhookEvent,
   fillTrackingUrl,
   SIGNATURE_HEADER,
+  TEST_HEADER,
+  LIVE_KEY_PREFIX,
+  TEST_KEY_PREFIX,
+  TEST_ID_BASE,
   VERSION,
   API_VERSION,
   DEFAULT_BASE_URL,

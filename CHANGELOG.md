@@ -2,7 +2,17 @@
 
 All notable changes to this package are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the package uses [Semantic Versioning](https://semver.org/).
-While the version is `0.x`, minor releases may contain small breaking changes; they will always be listed here.
+
+## [1.0.0] - 2026-12-12
+
+First stable release. The public interface is now covered by Semantic Versioning: no breaking changes without a
+new major version. Code written for 0.x keeps working unchanged.
+
+### Added
+
+- `WebhookEventGuard` - exactly-once webhook processing: `guard.accept(event)` is `true` once per event and never
+  for an outdated state of an order. In-memory by default; pass `claim` to share state between processes (Redis, SQL).
+- Releases are built and published by GitHub Actions with npm provenance (signed build attestation).
 
 ## [0.2.0] - 2026-11-20
 
@@ -32,7 +42,7 @@ Feature parity with the official PHP SDK. API version `2026-10-23`. Code written
 
 ## [0.1.0] - 2026-11-19
 
-First public (beta) release: every REST endpoint of the Partner API v1, retries with an `Idempotency-Key` on
+First public release: every REST endpoint of the Partner API v1, retries with an `Idempotency-Key` on
 `createOrder`, pagination helpers, `BirinchishopError`, webhook signature verification and `fillTrackingUrl`.
 
 [0.2.0]: https://github.com/Birinchishop/birinchishop-node/releases/tag/v0.2.0

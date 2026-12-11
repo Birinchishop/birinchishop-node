@@ -1,6 +1,6 @@
 {
   "name": "birinchishop",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Official Node.js client for the Birinchi Shop Partner API (CPA affiliate network, Uzbekistan): offers, tracking links, orders, stats, events, webhooks, Meta ads, test mode (sandbox).",
   "keywords": [
     "birinchishop",

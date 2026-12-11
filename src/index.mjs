@@ -15,6 +15,7 @@ export const {
   NetworkError,
   verifyWebhookSignature,
   constructWebhookEvent,
+  WebhookEventGuard,
   fillTrackingUrl,
   SIGNATURE_HEADER,
   TEST_HEADER,

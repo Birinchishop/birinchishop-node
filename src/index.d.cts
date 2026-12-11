@@ -465,6 +465,15 @@ export declare function constructWebhookEvent(
   secret: string,
   options?: { toleranceSec?: number; now?: number },
 ): WebhookEvent;
+/**
+ * Exactly-once webhook processing: `accept(event)` is true once per event id and never for an outdated state of
+ * an order. In-memory LRU by default; pass `claim` to share state between processes.
+ */
+export declare class WebhookEventGuard {
+  constructor(options?: { maxEvents?: number; claim?: (key: string) => boolean | Promise<boolean> });
+  accept(event: WebhookEvent | Record<string, unknown>): boolean;
+  acceptAsync(event: WebhookEvent | Record<string, unknown>): Promise<boolean>;
+}
 export declare function fillTrackingUrl(
   template: string,
   values?: Partial<Record<'click_id' | 'sub1' | 'sub2' | 'sub3' | 'sub4' | 'sub5', string | number>>,

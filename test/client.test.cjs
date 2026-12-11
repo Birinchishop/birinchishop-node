@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const {
   Birinchishop, BirinchishopError, BirinchishopSignatureError,
-  verifyWebhookSignature, constructWebhookEvent, fillTrackingUrl, VERSION,
+  verifyWebhookSignature, constructWebhookEvent, WebhookEventGuard, fillTrackingUrl, VERSION,
   InvalidRequestError, AuthenticationError, PermissionDeniedError, NotFoundError, ConflictError,
   RateLimitError, ServerError, NetworkError,
   POSTBACK_MACROS, TEST_HEADER, TEST_KEY_PREFIX, LIVE_KEY_PREFIX, TEST_ID_BASE,
@@ -405,4 +405,23 @@ test('test webhook events are recognisable; non-object bodies are rejected', () 
   assert.equal(TEST_HEADER, 'x-birinchishop-test');
   assert.throws(() => constructWebhookEvent('42', sign('42', t), SECRET, { now: t }), TypeError);
   assert.throws(() => constructWebhookEvent('not json', sign('not json', t), SECRET, { now: t }), SyntaxError);
+});
+
+test('WebhookEventGuard: exactly-once, newest state wins', async () => {
+  const evt = (n, order, at) => ({ id: `evt_${n}`, type: 'order.status_changed', created_at: at, data: { order_id: order, order: { id: order } } });
+  const g = new WebhookEventGuard();
+  assert.equal(g.accept(evt(1, 7, '2026-12-01T10:00:00.000Z')), true);
+  assert.equal(g.accept(evt(1, 7, '2026-12-01T10:00:00.000Z')), false); // redelivery
+  assert.equal(g.accept(evt(3, 7, '2026-12-01T12:00:00.000Z')), true);
+  assert.equal(g.accept(evt(2, 7, '2026-12-01T11:00:00.000Z')), false); // overtaken, older state
+  assert.equal(g.accept(evt(4, 8, '2026-12-01T09:00:00.000Z')), true);
+  assert.equal(g.accept({ type: 'x' }), true);
+  const small = new WebhookEventGuard({ maxEvents: 2 });
+  for (const n of [1, 2, 3]) assert.equal(small.accept(evt(n, n, '2026-12-01T10:00:00.000Z')), true);
+  assert.equal(small.accept(evt(1, 1, '2026-12-01T10:00:00.000Z')), true); // evicted
+  const seen = new Set();
+  const claim = async (k) => (seen.has(k) ? false : (seen.add(k), true));
+  assert.equal(await new WebhookEventGuard({ claim }).acceptAsync(evt(5, 5, '2026-12-01T10:00:00.000Z')), true);
+  assert.equal(await new WebhookEventGuard({ claim }).acceptAsync(evt(5, 5, '2026-12-01T10:00:00.000Z')), false);
+  assert.throws(() => new WebhookEventGuard({ maxEvents: 0 }), RangeError);
 });

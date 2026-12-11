@@ -129,7 +129,9 @@ Or receive signed webhooks (`kind: "json"`). Verify `X-Birinchishop-Signature` o
 
 ```js
 import express from 'express';
-import { constructWebhookEvent, BirinchishopSignatureError } from 'birinchishop';
+import { constructWebhookEvent, WebhookEventGuard, BirinchishopSignatureError } from 'birinchishop';
+
+const guard = new WebhookEventGuard(); // exactly-once: drops redeliveries and outdated states
 
 app.post('/hooks/birinchishop', express.raw({ type: 'application/json' }), (req, res) => {
   let event;
@@ -139,7 +141,7 @@ app.post('/hooks/birinchishop', express.raw({ type: 'application/json' }), (req,
     return res.sendStatus(e instanceof BirinchishopSignatureError ? 401 : 400);
   }
   res.sendStatus(200);                 // answer within 10 s, do slow work after
-  // Events may arrive twice or out of order: deduplicate by event.id
+  if (!guard.accept(event)) return;    // already processed (delivery is guaranteed with retries)
   if (event.test) { /* test event from a bsk_test_ key (also header X-Birinchishop-Test: true) */ }
   console.log(event.type, event.data.order_id, event.data.conversion_status);
 });

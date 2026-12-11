@@ -5,7 +5,7 @@
 
 const crypto = require('node:crypto');
 
-const VERSION = '0.2.0';
+const VERSION = '1.0.0';
 const API_VERSION = '2026-10-23';
 const DEFAULT_BASE_URL = 'https://birinchishop.uz/api/v1';
 
@@ -402,7 +402,7 @@ function verifyWebhookSignature(rawBody, header, secret, { toleranceSec = 300, n
  * Verify the signature and return the parsed event `{ id, type, api_version, created_at, data, test? }`.
  * Throws BirinchishopSignatureError if the signature is invalid or too old, SyntaxError if the (correctly
  * signed) body is not JSON and TypeError if it is not a JSON object.
- * Events may arrive twice or out of order: deduplicate by `event.id`.
+ * Delivery is guaranteed with retries; pass the event to `WebhookEventGuard` to process every change exactly once.
  * Test events (sent for a test key) have `test: true` and the header `X-Birinchishop-Test: true`.
  */
 function constructWebhookEvent(rawBody, header, secret, options) {
@@ -412,6 +412,76 @@ function constructWebhookEvent(rawBody, header, secret, options) {
   const event = JSON.parse(toBuffer(rawBody).toString('utf8'));
   if (event === null || typeof event !== 'object' || Array.isArray(event)) throw new TypeError('Webhook body is not a JSON object');
   return event;
+}
+
+/**
+ * Exactly-once processing for webhook events. Delivery is guaranteed with retries, so an event can be delivered
+ * again after a network error and two events about one order can overtake each other. `accept(event)` returns
+ * `true` once per event id and never for an older state of an order that was already processed.
+ *
+ *   const guard = new WebhookEventGuard();
+ *   if (guard.accept(event)) handle(event);   // then always answer 2xx
+ *
+ * In-memory LRU by default. For several processes pass `claim(key)`: it must atomically record the key in shared
+ * storage and return false if it already existed (e.g. Redis `SET key 1 NX EX 604800`); it may return a Promise —
+ * then use `await guard.acceptAsync(event)`.
+ */
+class WebhookEventGuard {
+  /** @param {{ maxEvents?: number, claim?: (key: string) => boolean | Promise<boolean> }} [options] */
+  constructor(options = {}) {
+    const max = options.maxEvents === undefined ? 10000 : Number(options.maxEvents);
+    if (!Number.isInteger(max) || max < 1) throw new RangeError('maxEvents must be an integer >= 1');
+    this._max = max;
+    this._claim = typeof options.claim === 'function' ? options.claim : null;
+    this._seen = new Map();
+    this._latest = new Map();
+  }
+
+  _parts(event) {
+    const e = event && typeof event === 'object' ? event : {};
+    const data = e.data && typeof e.data === 'object' ? e.data : {};
+    const order = data.order && typeof data.order === 'object' ? data.order : {};
+    const rawId = order.id !== undefined && order.id !== null ? order.id : data.order_id;
+    return { id: e.id ? String(e.id) : '', orderId: rawId === undefined || rawId === null ? '' : String(rawId), at: e.created_at ? String(e.created_at) : '' };
+  }
+
+  _touch(map, key, value) {
+    map.delete(key);
+    map.set(key, value);
+    while (map.size > this._max) map.delete(map.keys().next().value);
+  }
+
+  _fresh(p) {
+    if (!p.orderId || !p.at) return true;
+    const last = this._latest.get(p.orderId);
+    if (last !== undefined && p.at < last) return false;
+    this._touch(this._latest, p.orderId, p.at);
+    return true;
+  }
+
+  /** @returns {boolean} true if the event is new and not outdated */
+  accept(event) {
+    const p = this._parts(event);
+    if (!p.id) return true;
+    if (this._claim) {
+      if (!this._claim(`evt:${p.id}`)) return false;
+    } else {
+      if (this._seen.has(p.id)) { this._touch(this._seen, p.id, 1); return false; }
+      this._touch(this._seen, p.id, 1);
+    }
+    return this._fresh(p);
+  }
+
+  /** Same as accept() for an async `claim` (shared storage). @returns {Promise<boolean>} */
+  async acceptAsync(event) {
+    const p = this._parts(event);
+    if (!p.id) return true;
+    if (this._claim) {
+      if (!(await this._claim(`evt:${p.id}`))) return false;
+      return this._fresh(p);
+    }
+    return this.accept(event);
+  }
 }
 
 /**
@@ -450,6 +520,7 @@ module.exports = {
   NetworkError,
   verifyWebhookSignature,
   constructWebhookEvent,
+  WebhookEventGuard,
   fillTrackingUrl,
   SIGNATURE_HEADER,
   TEST_HEADER,

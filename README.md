@@ -58,7 +58,7 @@ for await (const order of bs.iterOrders({ conversion_status: 'sale', date_from: 
 > **`createOrder` with a live key creates a REAL order.** A call center phones the customer and a courier delivers the product.
 > Use it only for a real customer who asked to order, with their correct phone number.
 > **Never send test, sample or fake orders — the account gets blocked.** Use a [test key](#test-mode-sandbox) to try your integration.
-> It needs the `orders:write` scope and an account with at least 3 delivered orders (or admin approval).
+> It needs the `orders:write` scope, open to every partner account (up to 50 orders a day on a new account, 500 after 3 delivered orders).
 
 ```js
 const res = await bs.createOrder(
@@ -85,7 +85,7 @@ try {
   else if (e instanceof RateLimitError) { /* 429 after the SDK's own retries; see e.retryAfter */ }
   else if (e instanceof NetworkError) { /* no response: network_error | timeout | aborted */ }
   else if (e instanceof BirinchishopError) {
-    if (e.code === 'orders_write_not_allowed') { /* needs 3 delivered orders or admin approval */ }
+    if (e.code === 'insufficient_scope') { /* the key has no orders:write scope */ }
     console.error(e.status, e.code, e.message, e.requestId); // send request_id to support
   } else throw e;
 }
